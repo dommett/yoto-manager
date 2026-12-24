@@ -175,19 +175,20 @@ export async function updatePlaylist(card: Card): Promise<PublishResult> {
 
   // Generated icons (Numbers/PixelNum) are data: URLs; Yoto only accepts
   // yoto:#<mediaId> in display.icon16x16. Upload each distinct one first (deduped
-  // by content hash) and map data-URL -> yoto ref. A failed upload just leaves
-  // that track on its original icon rather than failing the whole publish.
+  // by content hash). Abort before saving if any icon cannot be published.
+  const invalidIcon = card.tracks.find((t) => t.icon && !t.icon.startsWith('data:') && !toIconRef(t.icon));
+  if (invalidIcon) {
+    return { ok: false, reason: `Unrecognized icon for "${invalidIcon.title}" - choose another icon` };
+  }
   const dataIcons = [...new Set(card.tracks.map((t) => t.icon).filter((ic): ic is string => !!ic && ic.startsWith('data:')))];
   const refByData = new Map<string, string>();
-  await Promise.all(
-    dataIcons.map(async (d) => {
-      try {
-        refByData.set(d, await uploadDisplayIcon(d));
-      } catch {
-        /* keep original icon on failure */
-      }
-    }),
-  );
+  try {
+    await Promise.all(dataIcons.map(async (d) => {
+      refByData.set(d, await uploadDisplayIcon(d));
+    }));
+  } catch (e) {
+    return { ok: false, reason: `Could not save track icons: ${e instanceof Error ? e.message : String(e)}` };
+  }
 
   // Rebuild chapters in the user's (possibly reordered) track order. We start
   // from each track's ORIGINAL canonical chapter so every `yoto:#` media/icon
@@ -203,33 +204,37 @@ export async function updatePlaylist(card: Card): Promise<PublishResult> {
     const uploadedRef = t.icon && t.icon.startsWith('data:') ? refByData.get(t.icon) : undefined;
     const iconRef = uploadedRef ?? toIconRef(t.icon);
     const display = iconRef ? { icon16x16: iconRef } : orig?.display;
-    // a freshly uploaded track carries a yoto:# trackUrl; otherwise keep origin
-    const trackUrl = isYotoRef(t.trackUrl) ? t.trackUrl : origTrack?.trackUrl;
+    // Never publish signed preview URLs as media references.
+    const trackUrl = t.streamFormat || isYotoRef(t.trackUrl) ? t.trackUrl : origTrack?.trackUrl;
 
+    const replaced = isYotoRef(t.trackUrl);
     const innerTrack = {
       ...(origTrack ?? {}),
       key: '01',
       title: t.title,
       overlayLabel,
-      duration: t.duration || origTrack?.duration || 0,
-      fileSize: t.size || origTrack?.fileSize || 0,
-      type: origTrack?.type ?? 'audio',
+      duration: replaced || t.streamFormat ? t.duration : origTrack?.duration ?? t.duration,
+      fileSize: replaced || t.streamFormat ? t.size : origTrack?.fileSize ?? t.size,
+      type: t.streamFormat ? 'stream' : replaced ? 'audio' : origTrack?.type ?? 'audio',
+      ...(replaced && t.audioFormat ? { format: t.audioFormat, channels: t.channels } : {}),
+      ...(t.streamFormat ? { format: t.streamFormat } : {}),
       ...(display ? { display } : {}),
       ...(trackUrl ? { trackUrl } : {}),
     };
 
+    const tracks = [innerTrack, ...(orig?.tracks ?? []).slice(1)];
     return {
       ...(orig ?? {}),
       key,
       title: t.title,
       overlayLabel,
-      duration: t.duration || orig?.duration || 0,
-      fileSize: t.size || orig?.fileSize || 0,
+      duration: tracks.reduce((sum, tr) => sum + (tr.duration ?? 0), 0),
+      fileSize: tracks.reduce((sum, tr) => sum + (tr.fileSize ?? 0), 0),
       ...(display ? { display } : {}),
       // a UI row is the chapter's FIRST track; any further tracks in that
       // chapter are carried over untouched. Writing just [innerTrack] would
       // delete them from the card - silently, on every publish.
-      tracks: [innerTrack, ...(orig?.tracks ?? []).slice(1)],
+      tracks,
     };
   });
 
@@ -238,7 +243,9 @@ export async function updatePlaylist(card: Card): Promise<PublishResult> {
   // keys drifted from the server's (a failed refetch after an earlier publish),
   // and saving it would blank that track's media on Yoto. Newly uploaded rows
   // carry their own yoto:# ref, so they are fine.
-  const orphans = creating ? [] : card.tracks.filter((t) => !isYotoRef(t.trackUrl) && !byKey.has(t.key));
+  const orphans = creating ? [] : card.tracks.filter((t) =>
+    !(t.streamFormat && t.trackUrl && t.key.startsWith('stream:')) && !isYotoRef(t.trackUrl) && !byKey.has(t.key),
+  );
   if (orphans.length) {
     return {
       ok: false,
@@ -261,6 +268,8 @@ export async function updatePlaylist(card: Card): Promise<PublishResult> {
     autoadvance: card.settings.loop ? 'repeat' : 'next',
     shuffle,
   };
+  const duration = chapters.reduce((sum, ch) => sum + ch.duration, 0);
+  const fileSize = chapters.reduce((sum, ch) => sum + ch.fileSize, 0);
   const payload: Record<string, unknown> = {
     // omit cardId when creating - Yoto assigns one and returns it
     ...(creating ? {} : { cardId: raw!.cardId }),
@@ -268,6 +277,7 @@ export async function updatePlaylist(card: Card): Promise<PublishResult> {
     ...(raw?.slug ? { slug: raw.slug } : {}),
     metadata: {
       ...raw?.metadata,
+      media: { ...raw?.metadata?.media, duration, fileSize, readableFileSize: Math.round(fileSize / 1024 / 1024 * 10) / 10 },
       ...(cover ? { cover } : {}),
       description: card.description ?? raw?.metadata?.description ?? '',
     },
