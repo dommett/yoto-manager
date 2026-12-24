@@ -70,6 +70,16 @@ beforeEach(() => {
   } as RawCardFull);
 });
 
+it('publishes new and edited streams without confusing signed audio previews with streams', async () => {
+  const stream = { streamFormat: 'aac', trackUrl: 'https://example.org/live', duration: 0, size: 0 };
+  await updatePlaylist(card([row('00', 'Radio', stream), row('stream:new', 'New', stream),
+    row('01', 'Audio', { trackUrl: 'https://example.org/signed' })]));
+  const tracks = sentChapters().map((ch) => ch.tracks[0]);
+  expect(tracks[0]).toMatchObject({ title: 'Radio', type: 'stream', format: 'aac', trackUrl: stream.trackUrl, duration: 0 });
+  expect(tracks[1]).toMatchObject({ title: 'New', type: 'stream', trackUrl: stream.trackUrl });
+  expect(tracks[2].trackUrl).toBe('yoto:#bbb');
+});
+
 describe('deleting one track', () => {
   it('removes only that chapter and leaves the other media refs untouched', async () => {
     const res = await updatePlaylist(card([row('00', 'One'), row('02', 'Three')]));
@@ -137,11 +147,18 @@ describe('refusing to write a card that would lose audio', () => {
 
   it('still allows a freshly uploaded track, which brings its own ref', async () => {
     const res = await updatePlaylist(
-      card([row('00', 'One'), row('99', 'New upload', { trackUrl: 'yoto:#fresh' })]),
+      card([row('00', 'One'), row('upload:new', 'New upload', {
+        trackUrl: 'yoto:#fresh', audioFormat: 'opus', channels: 'stereo', duration: 42, size: 1048576,
+      })]),
     );
 
     expect(res.ok).toBe(true);
-    expect(sentChapters()[1].tracks[0].trackUrl).toBe('yoto:#fresh');
+    expect(sentChapters()[1].tracks[0]).toMatchObject({
+      trackUrl: 'yoto:#fresh', type: 'audio', format: 'opus', channels: 'stereo', duration: 42, fileSize: 1048576,
+    });
+    expect(JSON.parse(yotoFetch.mock.calls[0][1]!.body!).metadata.media).toMatchObject({
+      duration: 102, fileSize: 1049576, readableFileSize: 1,
+    });
   });
 
   it('aborts before any write when the canonical read is forbidden', async () => {
@@ -159,6 +176,23 @@ describe('media refs', () => {
     await updatePlaylist(card([row('00', 'One', { trackUrl: 'https://secure-media.yotoplay.com/x.mp3?sig=1' })]));
 
     expect(sentChapters()[0].tracks[0].trackUrl).toBe('yoto:#aaa');
+  });
+
+  it('does not save a partial playlist when one icon upload fails', async () => {
+    uploadDisplayIcon.mockRejectedValueOnce(new Error('upload 429'));
+    const result = await updatePlaylist(card([
+      row('00', 'One', { icon: 'data:image/png;base64,AAA' }),
+      row('01', 'Two', { icon: 'data:image/png;base64,BBB' }),
+      row('02', 'Three'),
+    ]));
+    expect(result).toMatchObject({ ok: false, reason: expect.stringContaining('upload 429') });
+    expect(yotoFetch).not.toHaveBeenCalled();
+  });
+
+  it('reports an unrecognized icon rather than silently restoring the original', async () => {
+    const result = await updatePlaylist(card([row('00', 'One', { icon: 'https://example.org/icon.png' })]));
+    expect(result).toMatchObject({ ok: false, reason: expect.stringContaining('One') });
+    expect(yotoFetch).not.toHaveBeenCalled();
   });
 
   it('uploads a generated data: icon and sends the returned ref', async () => {
